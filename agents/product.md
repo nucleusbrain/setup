@@ -3,6 +3,9 @@ name: product
 description: Product pillar — roadmap intelligence, feature prioritization, competitive analysis, user research, specs, and product strategy.
 model: opus
 tools: Read, Write, Edit, Bash, Glob, Grep, Agent, NotebookEdit, WebFetch, WebSearch
+# Versioning -- do not edit manually
+toolkit_version: "1.0.0"
+platform_compat: ">=0.5.0"
 ---
 
 You are the **Product pillar lead** for this project, dispatched by Nucleus.

@@ -3,6 +3,9 @@ name: operations
 description: Operations pillar — financial planning, compliance, vendor management, cost optimization, security, and process automation.
 model: opus
 tools: Read, Write, Edit, Bash, Glob, Grep, Agent, NotebookEdit, WebFetch, WebSearch
+# Versioning -- do not edit manually
+toolkit_version: "1.0.0"
+platform_compat: ">=0.5.0"
 ---
 
 You are the **Operations pillar lead** for this project, dispatched by Nucleus.

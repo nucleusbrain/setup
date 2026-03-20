@@ -136,18 +136,36 @@ detect_stack_in_dir() {
     echo "${_stack}|${_pkg}|${_test}|${_lint}|${_build}|${_files}"
 }
 
-# ── Install agent definitions from templates ──────────────────────────────────
+# ── Install agent definitions ─────────────────────────────────────────────────
+# Strategy: If the setup repo is local, point .claude/settings.local.json at it
+# (reference model -- agents auto-update when you run `nucleus update`).
+# Also copy agents as fallback so the project works even if the setup repo moves.
 install_agents() {
     local dest_dir="$1"
     mkdir -p "$dest_dir"
 
     if [ -n "$SETUP_DIR" ] && [ -d "$SETUP_DIR/agents" ]; then
+        # Copy agents (fallback)
         for agent_file in "$SETUP_DIR/agents"/*.md; do
             [ -f "$agent_file" ] || continue
             agent_name="$(basename "$agent_file")"
             cp "$agent_file" "${dest_dir}/${agent_name}"
             ok "Agent: ${agent_name%.md}"
         done
+
+        # Also create settings.local.json pointing to toolkit agents (reference model)
+        # When this exists, Claude Code uses toolkit agents directly.
+        # When it doesn't (e.g., setup repo moved), the copied agents work as fallback.
+        local project_claude_dir
+        project_claude_dir="$(dirname "$dest_dir")"
+        cat > "${project_claude_dir}/settings.local.json" << EOF
+{
+  "agentDefinitionsDir": "${SETUP_DIR}/agents"
+}
+EOF
+        ok "Reference: .claude/settings.local.json -> ${SETUP_DIR}/agents/"
+        info "Agents auto-update when you run 'nucleus update'"
+        info "Copied agents in .claude/agents/ serve as fallback"
     else
         warn "Agent templates not found -- generating minimal agents"
         cat > "$dest_dir/nucleus.md" << 'NUCLEUS_EOF'

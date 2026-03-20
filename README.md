@@ -20,7 +20,7 @@ nucleus init --api http://localhost:8100
 claude --agent nucleus
 ```
 
-The installer runs an interactive wizard that configures everything: company identity, priorities, API keys, and infrastructure.
+The installer asks 3 questions (name, API key, optional integrations) and starts. Nucleus itself handles the real onboarding in conversation.
 
 ## What's in This Repo
 
@@ -29,7 +29,7 @@ This is the **open-source setup toolkit**. It contains everything needed to depl
 ```
 setup/
   setup.sh              One-line installer (curl target)
-  setup-wizard.py       Interactive TUI wizard (8 steps, arrow-key menus)
+  setup-wizard.py       Minimal setup (3 questions: name, API key, integrations)
   docker-compose.yml    Infrastructure definition (k3s + bootstrap)
   nucleus               CLI tool (start, stop, status, init, update)
   nucleus-init.sh       Project bootstrapper (single-repo + org-mode)
@@ -209,16 +209,50 @@ curl localhost:8100/api/next            # AI recommendation
 curl -X POST localhost:8100/api/brain/query -d '{"query":"..."}'  # Brain search
 ```
 
-## Upgrading
+## Versioning
+
+Two things version independently:
+
+| Layer | What | Updated By | Changes |
+|-------|------|-----------|---------|
+| **Toolkit** | Agents, CLI, wizard, compose | `nucleus update` (git pull) | Fast, lightweight |
+| **Platform** | Docker images (orchestrator, brain, dashboard) | `nucleus upgrade` (docker pull) | Slower, heavier |
+
+The toolkit declares which platform versions it's compatible with. Check with `nucleus doctor`.
 
 ```bash
-cd ~/nucleus    # or wherever you installed
-nucleus update  # Pull latest setup toolkit
+# See both versions
+nucleus version
+#   Toolkit:   v1.0.0  (agents + CLI + wizard)
+#   Platform:  v0.5.15 (configured in .env.nucleus)
+#   Running:   v0.5.15 (from /api/version)
+#   Compatible: toolkit <-> platform OK
 
-# For infrastructure upgrades:
-# Edit NUCLEUS_VERSION in .env.nucleus (e.g., v0.6.0)
-nucleus restart
+# Update toolkit (new agents, CLI fixes, wizard improvements)
+nucleus update
+nucleus sync          # push new agents to connected projects
+
+# Upgrade platform (new orchestrator, brain, dashboard features)
+nucleus upgrade              # latest
+nucleus upgrade 0.6.0        # specific version
+
+# Full compatibility check
+nucleus doctor
 ```
+
+### Why separate?
+
+Agent prompts change 10x more often than Docker images. You shouldn't need to pull 500MB of Docker images to get a prompt improvement. Conversely, a new platform feature shouldn't require re-running init in every project.
+
+### How agents stay in sync
+
+When you run `nucleus init`, it does two things:
+1. **Reference**: Creates `.claude/settings.local.json` pointing to `~/nucleus/agents/`
+2. **Fallback copy**: Also copies agents to `.claude/agents/` in case the toolkit moves
+
+With the reference model, `nucleus update` automatically gives all projects new agents. If the reference path breaks, Claude Code falls back to the copied agents.
+
+To force-sync copies: `nucleus sync`
 
 ## Stopping and Removing
 

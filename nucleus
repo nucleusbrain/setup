@@ -3,15 +3,23 @@
 #
 # Install: The setup.sh installer links this to /usr/local/bin/nucleus
 #
+# Two things version independently:
+#   TOOLKIT  = this repo (agents, CLI, wizard, compose)  → nucleus update
+#   PLATFORM = Docker images (orchestrator, brain, dash)  → nucleus upgrade
+#
 # Subcommands:
 #   nucleus init [args...]     Bootstrap Nucleus into current project
-#   nucleus update             Pull latest setup repo updates
-#   nucleus version            Show installed version
-#   nucleus status             Show orchestrator health
-#   nucleus logs               Tail container logs
-#   nucleus start              Start Nucleus infrastructure
-#   nucleus stop               Stop Nucleus infrastructure
-#   nucleus restart             Restart Nucleus infrastructure
+#   nucleus start              Start infrastructure
+#   nucleus stop               Stop infrastructure
+#   nucleus restart            Restart infrastructure
+#   nucleus status             Show health + versions
+#   nucleus version            Show toolkit + platform versions
+#   nucleus update             Pull latest toolkit (agents, CLI, wizard)
+#   nucleus upgrade [VERSION]  Pull latest platform images + restart
+#   nucleus sync               Push latest agents to connected projects
+#   nucleus doctor             Check compatibility between toolkit + platform
+#   nucleus logs [-f]          Tail container logs
+#   nucleus wizard             Re-run the setup wizard
 #   nucleus help               Show this help
 
 set -euo pipefail
@@ -32,36 +40,86 @@ info() { echo -e "  ${DIM}$*${RESET}"; }
 # ── Locate the setup directory ────────────────────────────────────────────────
 
 find_setup_dir() {
-    # 1. Explicit env var
     if [ -n "${NUCLEUS_HOME:-}" ] && [ -d "$NUCLEUS_HOME" ]; then
-        echo "$NUCLEUS_HOME"
-        return
+        echo "$NUCLEUS_HOME"; return
     fi
-
-    # 2. Walk up from this script's location (handles symlinks)
     local script_dir
     script_dir="$(cd "$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")" && pwd)"
-    if [ -f "$script_dir/setup-wizard.py" ]; then
-        echo "$script_dir"
-        return
+    if [ -f "$script_dir/versions.json" ]; then
+        echo "$script_dir"; return
     fi
-
-    # 3. Common install locations
-    for dir in \
-        "$HOME/nucleus" \
-        "$HOME/.nucleus" \
-        "$HOME/Code/nucleus" \
-        "$HOME/Projects/nucleus"; do
+    for dir in "$HOME/nucleus" "$HOME/.nucleus" "$HOME/Code/nucleus" "$HOME/Projects/nucleus"; do
         if [ -d "$dir" ] && [ -f "$dir/docker-compose.yml" ]; then
-            echo "$dir"
-            return
+            echo "$dir"; return
         fi
     done
-
-    echo ""  # not found
+    echo ""
 }
 
 SETUP_DIR="$(find_setup_dir)"
+
+# ── Version helpers ──────────────────────────────────────────────────────────
+
+get_toolkit_version() {
+    if [ -f "$SETUP_DIR/versions.json" ]; then
+        python3 -c "import json; print(json.load(open('$SETUP_DIR/versions.json'))['toolkit'])" 2>/dev/null || echo "unknown"
+    else
+        echo "unknown"
+    fi
+}
+
+get_platform_compat_min() {
+    if [ -f "$SETUP_DIR/versions.json" ]; then
+        python3 -c "import json; print(json.load(open('$SETUP_DIR/versions.json'))['platform_compat']['min'])" 2>/dev/null || echo "0.0.0"
+    else
+        echo "0.0.0"
+    fi
+}
+
+get_platform_compat_max() {
+    if [ -f "$SETUP_DIR/versions.json" ]; then
+        python3 -c "import json; print(json.load(open('$SETUP_DIR/versions.json'))['platform_compat']['max'])" 2>/dev/null || echo "99.99.99"
+    else
+        echo "99.99.99"
+    fi
+}
+
+get_running_platform_version() {
+    local port
+    port="$(get_port)"
+    curl -sf "http://localhost:${port}/api/version" 2>/dev/null | \
+        python3 -c "import sys,json; print(json.load(sys.stdin).get('version','unknown'))" 2>/dev/null || echo "not running"
+}
+
+get_configured_platform_version() {
+    local env_file
+    env_file="$(find_env_file)"
+    if [ -n "$env_file" ] && [ -f "$env_file" ]; then
+        grep -oP 'NUCLEUS_VERSION=v?\K[0-9.]+' "$env_file" 2>/dev/null || echo "latest"
+    else
+        echo "not configured"
+    fi
+}
+
+# Compare semver: returns 0 if $1 >= $2
+semver_gte() {
+    python3 -c "
+import sys
+def parse(v):
+    return tuple(int(x) for x in v.split('.'))
+sys.exit(0 if parse('$1') >= parse('$2') else 1)
+" 2>/dev/null
+}
+
+# Compare semver: returns 0 if $1 < $2
+semver_lt() {
+    python3 -c "
+import sys
+def parse(v):
+    return tuple(int(x) for x in v.split('.'))
+sys.exit(0 if parse('$1') < parse('$2') else 1)
+" 2>/dev/null
+}
 
 # ── Usage ────────────────────────────────────────────────────────────────────
 
@@ -69,28 +127,34 @@ usage() {
     cat << 'EOF'
 Nucleus Brain — autonomous AI enterprise platform
 
+Two things version independently:
+  TOOLKIT  = agents + CLI + wizard (this repo)       → nucleus update
+  PLATFORM = Docker images (orchestrator + brain)     → nucleus upgrade
+
 Usage:
-  nucleus init [--api URL] [--instance ID] [--skip-beads]
-  nucleus update
-  nucleus version
-  nucleus status
-  nucleus start
-  nucleus stop
-  nucleus restart
-  nucleus logs [-f]
-  nucleus wizard
-  nucleus help
+  nucleus init [--api URL] [--instance ID]   Bootstrap Nucleus into current project
+  nucleus start                              Start infrastructure
+  nucleus stop                               Stop infrastructure (data preserved)
+  nucleus restart                            Restart infrastructure
+  nucleus status                             Health + versions + compatibility
+  nucleus version                            Show toolkit + platform versions
+  nucleus update                             Pull latest toolkit (agents, CLI, wizard)
+  nucleus upgrade [VERSION]                  Pull latest platform images + restart
+  nucleus sync                               Copy latest agents to connected projects
+  nucleus doctor                             Full compatibility check
+  nucleus logs [-f]                          Container logs
+  nucleus wizard                             Re-run the setup wizard
+  nucleus help                               This help
 
 Environment:
-  NUCLEUS_HOME    Path to Nucleus setup directory (auto-detected if not set)
+  NUCLEUS_HOME    Path to Nucleus setup directory (auto-detected)
 
 Examples:
-  nucleus init                         Bootstrap Nucleus into current project
-  nucleus init --api http://localhost:8100
-  nucleus status                       Show orchestrator health
-  nucleus start                        Start infrastructure
-  nucleus stop                         Stop infrastructure
-  nucleus logs -f                      Follow container logs
+  nucleus init                               Wire current project to Nucleus
+  nucleus init --api http://localhost:8100    With explicit API endpoint
+  nucleus update                             Get latest agents + CLI
+  nucleus upgrade 0.6.0                      Upgrade platform to v0.6.0
+  nucleus doctor                             Check everything is compatible
 EOF
 }
 
@@ -104,7 +168,6 @@ require_setup_dir() {
     fi
 }
 
-# Detect the .env.nucleus file location
 find_env_file() {
     if [ -f "$SETUP_DIR/.env.nucleus" ]; then
         echo "$SETUP_DIR/.env.nucleus"
@@ -113,19 +176,17 @@ find_env_file() {
     fi
 }
 
-# Run docker compose with the right config
 dc() {
     require_setup_dir
     local env_file
     env_file="$(find_env_file)"
     if [ -z "$env_file" ]; then
-        err "No .env.nucleus found. Run the setup wizard first: nucleus wizard"
+        err "No .env.nucleus found. Run: nucleus wizard"
         exit 1
     fi
     docker compose -f "$SETUP_DIR/docker-compose.yml" --env-file "$env_file" "$@"
 }
 
-# Read ORCHESTRATOR_PORT from .env.nucleus (default 8100)
 get_port() {
     local env_file
     env_file="$(find_env_file)"
@@ -134,6 +195,14 @@ get_port() {
     else
         echo "8100"
     fi
+}
+
+# Find all projects connected to this Nucleus installation
+find_connected_projects() {
+    # Search common locations for .nucleus/config.json files
+    find "$HOME/Code" "$HOME/Projects" "$HOME/src" 2>/dev/null \
+        -maxdepth 3 -name "config.json" -path "*/.nucleus/*" \
+        -exec grep -l "$(get_port)" {} \; 2>/dev/null || true
 }
 
 # ── Subcommands ──────────────────────────────────────────────────────────────
@@ -145,28 +214,156 @@ cmd_init() {
 
 cmd_update() {
     require_setup_dir
-    echo -e "${CYAN}Updating Nucleus Brain...${RESET}"
-    git -C "$SETUP_DIR" pull origin main
-    ok "Updated to $(cat "$SETUP_DIR/VERSION" 2>/dev/null || echo 'latest')"
+    local old_ver
+    old_ver="$(get_toolkit_version)"
+
+    echo -e "${CYAN}Updating Nucleus toolkit...${RESET}"
+    git -C "$SETUP_DIR" pull origin main 2>&1
+
+    local new_ver
+    new_ver="$(get_toolkit_version)"
+
+    if [ "$old_ver" = "$new_ver" ]; then
+        ok "Already up to date (toolkit v${new_ver})"
+    else
+        ok "Updated toolkit: v${old_ver} -> v${new_ver}"
+        echo ""
+        info "Agent definitions updated in: $SETUP_DIR/agents/"
+        info "To push new agents to your projects, run: nucleus sync"
+    fi
+}
+
+cmd_upgrade() {
+    require_setup_dir
+    local env_file
+    env_file="$(find_env_file)"
+    if [ -z "$env_file" ]; then
+        err "No .env.nucleus found. Run: nucleus wizard"
+        exit 1
+    fi
+
+    local current_ver
+    current_ver="$(get_configured_platform_version)"
+    local target_ver="${1:-}"
+
+    if [ -z "$target_ver" ]; then
+        echo -e "${CYAN}Pulling latest platform images...${RESET}"
+        # Update .env.nucleus to use latest
+        sed -i "s/^NUCLEUS_VERSION=.*/NUCLEUS_VERSION=latest/" "$env_file" 2>/dev/null || true
+    else
+        echo -e "${CYAN}Upgrading platform to v${target_ver}...${RESET}"
+        sed -i "s/^NUCLEUS_VERSION=.*/NUCLEUS_VERSION=v${target_ver}/" "$env_file" 2>/dev/null || true
+    fi
+
+    dc pull
+    dc up -d
+
+    local new_ver
+    new_ver="${target_ver:-latest}"
+    ok "Platform upgraded: ${current_ver} -> ${new_ver}"
+    echo ""
+    info "Waiting for orchestrator to start..."
+
+    # Wait for health
+    local port
+    port="$(get_port)"
+    for i in $(seq 1 30); do
+        if curl -sf "http://localhost:${port}/health" >/dev/null 2>&1; then
+            local running_ver
+            running_ver="$(get_running_platform_version)"
+            ok "Platform running: v${running_ver}"
+            echo ""
+            info "Run 'nucleus doctor' to check compatibility"
+            return
+        fi
+        sleep 3
+    done
+
+    warn "Platform not responding after 90s -- check: nucleus logs"
+}
+
+cmd_sync() {
+    require_setup_dir
+    local toolkit_ver
+    toolkit_ver="$(get_toolkit_version)"
+
+    echo -e "${CYAN}Syncing agents (toolkit v${toolkit_ver})${RESET}"
+    echo ""
+
+    local found=0
+    while IFS= read -r config_file; do
+        [ -z "$config_file" ] && continue
+        local project_dir
+        project_dir="$(dirname "$(dirname "$config_file")")"
+        local project_name
+        project_name="$(basename "$project_dir")"
+        local agents_dir="$project_dir/.claude/agents"
+
+        if [ -d "$agents_dir" ]; then
+            # Check if agents were copied (not referenced)
+            if [ ! -L "$agents_dir" ] && [ -f "$agents_dir/nucleus.md" ]; then
+                cp "$SETUP_DIR/agents"/*.md "$agents_dir/"
+                ok "$project_name (.claude/agents/ updated)"
+                found=$((found + 1))
+            else
+                info "$project_name (uses reference -- already up to date)"
+                found=$((found + 1))
+            fi
+        fi
+    done < <(find_connected_projects)
+
+    if [ "$found" -eq 0 ]; then
+        info "No connected projects found."
+        info "Wire a project: cd ~/Code/your-project && nucleus init"
+    else
+        echo ""
+        ok "Synced $found project(s) to toolkit v${toolkit_ver}"
+    fi
 }
 
 cmd_version() {
     require_setup_dir
-    if [ -f "$SETUP_DIR/VERSION" ]; then
-        echo "Nucleus Brain v$(cat "$SETUP_DIR/VERSION")"
-    else
-        err "VERSION file not found"
-        exit 1
+    local toolkit_ver platform_ver running_ver
+
+    toolkit_ver="$(get_toolkit_version)"
+    platform_ver="$(get_configured_platform_version)"
+    running_ver="$(get_running_platform_version)"
+
+    echo -e "${BOLD}Nucleus Brain${RESET}"
+    echo ""
+    echo -e "  Toolkit:   ${CYAN}v${toolkit_ver}${RESET}  (agents + CLI + wizard)"
+    echo -e "  Platform:  ${CYAN}${platform_ver}${RESET}  (configured in .env.nucleus)"
+    echo -e "  Running:   ${CYAN}${running_ver}${RESET}  (from /api/version)"
+    echo ""
+
+    # Compatibility check
+    if [ "$running_ver" != "not running" ] && [ "$running_ver" != "unknown" ]; then
+        local compat_min compat_max
+        compat_min="$(get_platform_compat_min)"
+        compat_max="$(get_platform_compat_max)"
+
+        if semver_gte "$running_ver" "$compat_min" && semver_lt "$running_ver" "$compat_max"; then
+            ok "Compatible (platform ${running_ver} within ${compat_min}..${compat_max})"
+        else
+            warn "Version mismatch: toolkit expects platform ${compat_min}..${compat_max}, got ${running_ver}"
+            info "Run: nucleus update  (to update toolkit)"
+            info "  or: nucleus upgrade  (to update platform)"
+        fi
     fi
 }
 
 cmd_status() {
-    local port
+    require_setup_dir
+    local port toolkit_ver
     port="$(get_port)"
-    echo -e "${CYAN}Nucleus Brain Status${RESET}"
+    toolkit_ver="$(get_toolkit_version)"
+
+    echo -e "${BOLD}Nucleus Brain Status${RESET}"
+    echo ""
+    echo -e "  Toolkit: v${toolkit_ver}"
     echo ""
 
-    # Check Docker containers
+    # Docker
     if docker compose -f "$SETUP_DIR/docker-compose.yml" ps --status running 2>/dev/null | grep -q k3s; then
         ok "Docker: k3s running"
     else
@@ -175,19 +372,146 @@ cmd_status() {
         return 1
     fi
 
-    # Check API health
+    # API
     local health
     health=$(curl -sf "http://localhost:${port}/health" 2>/dev/null || echo "")
     if [ -n "$health" ]; then
-        ok "API: healthy (port ${port})"
-        local version
-        version=$(curl -sf "http://localhost:${port}/api/version" 2>/dev/null | python3 -c "import sys,json; print(json.load(sys.stdin).get('version','?'))" 2>/dev/null || echo "?")
-        info "Version: ${version}"
+        local running_ver
+        running_ver="$(get_running_platform_version)"
+        ok "API: healthy (port ${port}, platform v${running_ver})"
+
+        # Compatibility
+        local compat_min compat_max
+        compat_min="$(get_platform_compat_min)"
+        compat_max="$(get_platform_compat_max)"
+        if [ "$running_ver" != "unknown" ]; then
+            if semver_gte "$running_ver" "$compat_min" && semver_lt "$running_ver" "$compat_max"; then
+                ok "Compatibility: toolkit <-> platform OK"
+            else
+                warn "Compatibility: toolkit expects platform ${compat_min}..${compat_max}, got ${running_ver}"
+            fi
+        fi
     else
         warn "API: not responding on port ${port}"
         info "k3s may still be bootstrapping (~90 seconds on first start)"
     fi
 
+    echo ""
+}
+
+cmd_doctor() {
+    require_setup_dir
+    echo -e "${BOLD}Nucleus Doctor${RESET}"
+    echo ""
+
+    local issues=0
+    local toolkit_ver platform_ver running_ver
+    toolkit_ver="$(get_toolkit_version)"
+
+    # 1. Check toolkit
+    echo -e "  ${BOLD}Toolkit${RESET}"
+    ok "Version: v${toolkit_ver}"
+    if [ -d "$SETUP_DIR/agents" ]; then
+        local agent_count
+        agent_count=$(ls "$SETUP_DIR/agents"/*.md 2>/dev/null | wc -l)
+        ok "Agents: ${agent_count} definitions"
+    else
+        err "Agents directory missing: $SETUP_DIR/agents/"
+        issues=$((issues + 1))
+    fi
+
+    # Check if toolkit is up to date with remote
+    if git -C "$SETUP_DIR" remote -v 2>/dev/null | grep -q origin; then
+        local local_hash remote_hash
+        local_hash=$(git -C "$SETUP_DIR" rev-parse HEAD 2>/dev/null || echo "")
+        git -C "$SETUP_DIR" fetch origin main --quiet 2>/dev/null
+        remote_hash=$(git -C "$SETUP_DIR" rev-parse origin/main 2>/dev/null || echo "")
+        if [ -n "$local_hash" ] && [ -n "$remote_hash" ] && [ "$local_hash" != "$remote_hash" ]; then
+            warn "Toolkit is behind remote (run: nucleus update)"
+            issues=$((issues + 1))
+        else
+            ok "Toolkit is up to date with remote"
+        fi
+    fi
+    echo ""
+
+    # 2. Check platform
+    echo -e "  ${BOLD}Platform${RESET}"
+    local env_file
+    env_file="$(find_env_file)"
+    if [ -z "$env_file" ]; then
+        err ".env.nucleus not found (run: nucleus wizard)"
+        issues=$((issues + 1))
+    else
+        platform_ver="$(get_configured_platform_version)"
+        ok "Configured: ${platform_ver}"
+
+        running_ver="$(get_running_platform_version)"
+        if [ "$running_ver" = "not running" ]; then
+            warn "Platform not running (run: nucleus start)"
+            issues=$((issues + 1))
+        else
+            ok "Running: v${running_ver}"
+
+            # Compatibility check
+            local compat_min compat_max
+            compat_min="$(get_platform_compat_min)"
+            compat_max="$(get_platform_compat_max)"
+
+            if semver_gte "$running_ver" "$compat_min" && semver_lt "$running_ver" "$compat_max"; then
+                ok "Compatible: platform ${running_ver} in range [${compat_min}, ${compat_max})"
+            else
+                err "INCOMPATIBLE: platform ${running_ver} outside range [${compat_min}, ${compat_max})"
+                info "Fix: nucleus update (if toolkit is behind) or nucleus upgrade (if platform is behind)"
+                issues=$((issues + 1))
+            fi
+        fi
+    fi
+    echo ""
+
+    # 3. Check connected projects
+    echo -e "  ${BOLD}Connected Projects${RESET}"
+    local project_count=0
+    local stale_count=0
+    while IFS= read -r config_file; do
+        [ -z "$config_file" ] && continue
+        local project_dir
+        project_dir="$(dirname "$(dirname "$config_file")")"
+        local project_name
+        project_name="$(basename "$project_dir")"
+        local agents_dir="$project_dir/.claude/agents"
+
+        project_count=$((project_count + 1))
+
+        if [ -d "$agents_dir" ] && [ -f "$agents_dir/nucleus.md" ]; then
+            # Check agent version
+            local agent_ver
+            agent_ver=$(grep -oP 'toolkit_version:\s*"?\K[0-9.]+' "$agents_dir/nucleus.md" 2>/dev/null || echo "unknown")
+            if [ "$agent_ver" = "$toolkit_ver" ]; then
+                ok "$project_name: agents v${agent_ver} (current)"
+            else
+                warn "$project_name: agents v${agent_ver} (toolkit is v${toolkit_ver} -- run: nucleus sync)"
+                stale_count=$((stale_count + 1))
+                issues=$((issues + 1))
+            fi
+        else
+            warn "$project_name: no agents found"
+            issues=$((issues + 1))
+        fi
+    done < <(find_connected_projects)
+
+    if [ "$project_count" -eq 0 ]; then
+        info "No connected projects found"
+        info "Wire one: cd ~/Code/your-project && nucleus init"
+    fi
+    echo ""
+
+    # 4. Summary
+    if [ "$issues" -eq 0 ]; then
+        echo -e "  ${GREEN}${BOLD}All checks passed.${RESET}"
+    else
+        echo -e "  ${YELLOW}${BOLD}${issues} issue(s) found.${RESET}"
+    fi
     echo ""
 }
 
@@ -201,17 +525,16 @@ cmd_start() {
     ok "Started"
     info "Dashboard: http://localhost:${port}/admin"
     info "API docs:  http://localhost:${port}/docs"
-    info "Health:    http://localhost:${port}/health"
     echo ""
     info "First boot takes ~90 seconds for k3s to initialize."
-    info "Check status: nucleus status"
+    info "Check: nucleus status"
 }
 
 cmd_stop() {
     require_setup_dir
     echo -e "${CYAN}Stopping Nucleus Brain...${RESET}"
     dc down
-    ok "Stopped (data preserved)"
+    ok "Stopped (data preserved in Docker volumes)"
 }
 
 cmd_restart() {
@@ -249,12 +572,15 @@ fi
 
 case "$1" in
     init)       shift; cmd_init "$@" ;;
-    update)     shift; cmd_update "$@" ;;
-    version)    shift; cmd_version "$@" ;;
-    status)     shift; cmd_status "$@" ;;
     start)      shift; cmd_start "$@" ;;
     stop)       shift; cmd_stop "$@" ;;
     restart)    shift; cmd_restart "$@" ;;
+    status)     shift; cmd_status "$@" ;;
+    version)    shift; cmd_version "$@" ;;
+    update)     shift; cmd_update "$@" ;;
+    upgrade)    shift; cmd_upgrade "$@" ;;
+    sync)       shift; cmd_sync "$@" ;;
+    doctor)     shift; cmd_doctor "$@" ;;
     logs)       shift; cmd_logs "$@" ;;
     wizard)     shift; cmd_wizard "$@" ;;
     help|-h|--help)

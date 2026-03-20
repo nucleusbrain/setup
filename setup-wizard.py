@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
-"""Nucleus Setup Wizard — Interactive TUI onboarding.
+"""Nucleus Setup — Minimal installer.
 
 Usage:
     curl -sSL https://nucleusbrain.com/setup.sh | bash
 
-Proper TUI with arrow-key menus, cursor movement, masked passwords.
+Collects only what's needed to start:
+  - Instance name
+  - Anthropic API key
+  - Optional integrations (Telegram, GitHub, database)
+
+Everything else (mission, values, priorities, operating style, pillars)
+is handled by the Nucleus agent in conversation after startup.
 """
 
 from __future__ import annotations
 
-import atexit
 import json
 import os
 import re
@@ -29,66 +34,14 @@ import questionary
 from questionary import Style
 
 # ---------------------------------------------------------------------------
-# Paths — this file lives at the repo root (not scripts/)
+# Paths
 # ---------------------------------------------------------------------------
 
 REPO_ROOT = Path(__file__).resolve().parent
 ENV_FILE = REPO_ROOT / ".env.nucleus"
 COMPOSE_FILE = REPO_ROOT / "docker-compose.yml"
 MISSION_FILE = REPO_ROOT / "data" / "mission.json"
-ANALYTICS_FILE = REPO_ROOT / "data" / "wizard-analytics.jsonl"
-
-# ---------------------------------------------------------------------------
-# CS Instrumentation — track step timings and wizard completion
-# ---------------------------------------------------------------------------
-
-_wizard_start: float = 0.0
-_step_timings: list[dict] = []
-_wizard_instance_id: str = "unknown"
-_wizard_completed: bool = False
-
-
-def _track_step(step_name: str, step_num: int, duration: float, selection: str = ""):
-    """Record timing for a single wizard step."""
-    _step_timings.append(
-        {
-            "step_name": step_name,
-            "step_number": step_num,
-            "duration_seconds": round(duration, 2),
-            "selection": selection[:100],
-            "timestamp": time.time(),
-        }
-    )
-
-
-def _emit_wizard_analytics(instance_id: str, completed: bool):
-    """Write wizard analytics to JSONL."""
-    total_duration = time.time() - _wizard_start if _wizard_start > 0 else 0
-    payload = {
-        "event": "wizard_completed" if completed else "wizard_abandoned",
-        "instance_id": instance_id,
-        "total_duration_seconds": round(total_duration, 2),
-        "steps_completed": len(_step_timings),
-        "steps": _step_timings,
-        "completed": completed,
-        "timestamp": time.time(),
-    }
-    try:
-        ANALYTICS_FILE.parent.mkdir(exist_ok=True)
-        with open(ANALYTICS_FILE, "a") as f:
-            f.write(json.dumps(payload) + "\n")
-    except Exception:
-        pass
-
-
-def _on_exit():
-    """Emit analytics on wizard exit (handles Ctrl-C / early abandonment)."""
-    global _wizard_completed
-    if not _wizard_completed and _wizard_start > 0:
-        _emit_wizard_analytics(_wizard_instance_id, completed=False)
-
-
-atexit.register(_on_exit)
+VERSIONS_FILE = REPO_ROOT / "versions.json"
 
 # ---------------------------------------------------------------------------
 # Theme
@@ -151,34 +104,6 @@ def heading(msg: str):
     print(f"\n  {BOLD}{msg}{RESET}\n")
 
 
-def _ask_slider(
-    message: str,
-    left_label: str,
-    right_label: str,
-    tooltip: str,
-    position_labels: list[str],
-    default_idx: int,
-) -> float:
-    """Present a slider-style selection with 5 positions. Returns 0.0 to 1.0."""
-    dim(tooltip)
-    print(f"  {DIM}< {left_label}  ---  {right_label} >{RESET}")
-    print()
-    values = [0.0, 0.25, 0.5, 0.75, 1.0]
-    choices = []
-    for i, label in enumerate(position_labels):
-        parts = []
-        for j in range(5):
-            parts.append("*" if j == i else "o")
-        bar = "--".join(parts)
-        choices.append(questionary.Choice(f"{bar}  {label}", value=values[i]))
-    return ask(
-        questionary.select,
-        message=message,
-        choices=choices,
-        default=values[default_idx],
-    )
-
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -192,7 +117,7 @@ def slugify(text: str) -> str:
 
 
 def find_free_port() -> int:
-    for port in [8100, 8200, 8300, 8400, 8500, 8600, 8700, 8800]:
+    for port in range(8100, 8900, 100):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             if s.connect_ex(("127.0.0.1", port)) != 0:
                 return port
@@ -208,17 +133,36 @@ def ask(fn, **kwargs):
     return result
 
 
+def get_toolkit_version() -> str:
+    """Read toolkit version from versions.json."""
+    try:
+        v = json.loads(VERSIONS_FILE.read_text())
+        return v.get("toolkit", "1.0.0")
+    except Exception:
+        return "1.0.0"
+
+
+def get_platform_version() -> str:
+    """Read recommended platform version from VERSION file."""
+    try:
+        return (REPO_ROOT / "VERSION").read_text().strip()
+    except Exception:
+        return "latest"
+
+
 # ---------------------------------------------------------------------------
-# The wizard
+# The setup
 # ---------------------------------------------------------------------------
 
 
 def run():
-    global _wizard_start, _wizard_instance_id, _wizard_completed
-    _wizard_start = time.time()
-
     os.system("clear" if os.name != "nt" else "cls")
     print(BANNER)
+
+    toolkit_ver = get_toolkit_version()
+    platform_ver = get_platform_version()
+    dim(f"Toolkit v{toolkit_ver} | Platform v{platform_ver}")
+    print()
 
     # --- Prerequisites ---
     docker_ok = shutil.which("docker") is not None
@@ -232,314 +176,25 @@ def run():
     if docker_ok:
         ok("Docker is running")
     else:
-        warn("Docker not running — configure now, launch later")
+        warn("Docker not running -- configure now, launch later")
 
     # ------------------------------------------------------------------
-    # Step 1: Identity
+    # Step 1: Name your instance
     # ------------------------------------------------------------------
-    heading("1/8  Your business")
-    _step_start = time.time()
+    heading("Step 1 of 3 -- Name")
 
     company = ask(
         questionary.text,
-        message="Company name:",
+        message="Company or project name:",
         validate=lambda t: len(t.strip()) > 0 or "Required",
     )
-    _wizard_instance_id = slugify(company)
-    tagline = ask(questionary.text, message="One-line description:", default="")
-
-    industry = ask(
-        questionary.select,
-        message="Industry:",
-        choices=[
-            "SaaS / Software",
-            "E-commerce",
-            "Agency / Consulting",
-            "Restaurant / Food",
-            "Retail",
-            "Healthcare",
-            "Construction / Trades",
-            "Real Estate",
-            "Logistics / Delivery",
-            "Agriculture",
-            "Education",
-            "Finance / Fintech",
-            questionary.Separator(),
-            "Other",
-        ],
-    )
-    if industry == "Other":
-        industry = ask(questionary.text, message="Describe your industry:")
-
-    _track_step("business", 1, time.time() - _step_start, company)
+    instance_id = slugify(company)
+    ok(f"Instance ID: {instance_id}")
 
     # ------------------------------------------------------------------
-    # Step 2: Stage
+    # Step 2: API key
     # ------------------------------------------------------------------
-    heading("2/8  Where you are")
-    _step_start = time.time()
-
-    stage = ask(
-        questionary.select,
-        message="Stage:",
-        choices=[
-            questionary.Choice("Idea -- nothing built yet", value="idea"),
-            questionary.Choice("Early -- building or just launched", value="early"),
-            questionary.Choice("Growing -- working, need to scale", value="growing"),
-            questionary.Choice("Established -- profitable, optimizing", value="established"),
-            questionary.Choice("Scaling -- rapid growth", value="scaling"),
-        ],
-    )
-
-    team_size = int(
-        ask(
-            questionary.text,
-            message="Team size (humans):",
-            default="1",
-            validate=lambda t: t.isdigit() and int(t) >= 1 or "Enter a number >= 1",
-        )
-    )
-    geo = ask(questionary.text, message="Where do you operate?", default="Global")
-
-    _track_step("stage", 2, time.time() - _step_start, stage)
-
-    # ------------------------------------------------------------------
-    # Step 3: Operating Style
-    # ------------------------------------------------------------------
-    heading("3/8  Operating style")
-    _step_start = time.time()
-
-    dim("How should your AI workforce operate? Adjust each slider.")
-    dim("Defaults are based on your business stage.")
-    print()
-
-    _style_defaults: dict[str, tuple[int, int, int]] = {
-        "idea": (1, 1, 1),
-        "early": (1, 1, 1),
-        "growing": (2, 2, 2),
-        "established": (3, 3, 2),
-        "scaling": (3, 3, 2),
-    }
-    _risk_def, _horizon_def, _autonomy_def = _style_defaults.get(stage, (2, 2, 2))
-
-    risk_val = _ask_slider(
-        message="Risk appetite:",
-        left_label="Move fast, break things",
-        right_label="Careful and thorough",
-        tooltip="How much experimentation vs. stability do you want?",
-        position_labels=[
-            "Move fast, break things",
-            "Lean bold",
-            "Balanced",
-            "Lean careful",
-            "Careful and thorough",
-        ],
-        default_idx=_risk_def,
-    )
-
-    horizon_val = _ask_slider(
-        message="Planning horizon:",
-        left_label="Focus on this quarter",
-        right_label="5-year plan",
-        tooltip="Short-term execution vs. long-term strategy?",
-        position_labels=[
-            "Focus on this quarter",
-            "Near-term focus",
-            "Balanced",
-            "Long-term leaning",
-            "5-year plan",
-        ],
-        default_idx=_horizon_def,
-    )
-
-    autonomy_val = _ask_slider(
-        message="AI autonomy:",
-        left_label="Ask me everything",
-        right_label="Just do it",
-        tooltip="How much should the AI decide on its own?",
-        position_labels=[
-            "Ask me everything",
-            "Check on big calls",
-            "Balanced",
-            "Mostly autonomous",
-            "Just do it",
-        ],
-        default_idx=_autonomy_def,
-    )
-
-    operating_style = {
-        "risk_tolerance": risk_val,
-        "time_horizon": horizon_val,
-        "autonomy": autonomy_val,
-    }
-
-    print()
-    dim("These can be changed anytime in Settings.")
-
-    _track_step(
-        "operating_style",
-        3,
-        time.time() - _step_start,
-        f"risk={risk_val},horizon={horizon_val},autonomy={autonomy_val}",
-    )
-
-    # ------------------------------------------------------------------
-    # Step 4: Project state
-    # ------------------------------------------------------------------
-    heading("4/8  Starting point")
-    _step_start = time.time()
-
-    project_type = ask(
-        questionary.select,
-        message="Project state:",
-        choices=[
-            questionary.Choice("Greenfield -- starting fresh", value="greenfield"),
-            questionary.Choice("Brownfield -- have existing tools/code", value="brownfield"),
-        ],
-    )
-
-    existing_tools: list[str] = []
-    database_url: str = ""
-    if project_type == "brownfield":
-        tools_str = ask(questionary.text, message="Current tools (comma-separated):", default="")
-        existing_tools = [t.strip() for t in tools_str.split(",") if t.strip()]
-
-        print()
-        dim("Connect your existing database so Nucleus can learn your domain.")
-        dim("Supported: PostgreSQL, SQLite. Leave blank to skip (add later).")
-        print()
-
-        def _validate_db_url(value: str) -> bool | str:
-            v = value.strip()
-            if not v:
-                return True
-            if v.lower().endswith((".db", ".sqlite", ".sqlite3", ".s3db")):
-                return True
-            if v.startswith(("postgresql://", "postgres://")):
-                return True
-            if v.startswith("sqlite:///"):
-                return True
-            return "Enter a PostgreSQL URL (postgresql://...) or SQLite path (.db/.sqlite)"
-
-        raw_db_url = ask(
-            questionary.text,
-            message="Database connection string (or Enter to skip):",
-            default="",
-            validate=_validate_db_url,
-        )
-        database_url = raw_db_url.strip()
-
-    _track_step("project", 4, time.time() - _step_start, project_type)
-
-    # ------------------------------------------------------------------
-    # Step 5: Mission
-    # ------------------------------------------------------------------
-    heading("5/8  Mission")
-    _step_start = time.time()
-
-    mission_stmt = ask(
-        questionary.text,
-        message="Why does your business exist?",
-        validate=lambda t: len(t.strip()) > 0 or "Required",
-    )
-    values_str = ask(
-        questionary.text, message="Core values (comma-separated):", default="quality, speed"
-    )
-    values = [v.strip() for v in values_str.split(",") if v.strip()]
-
-    _track_step("mission", 5, time.time() - _step_start, mission_stmt[:50])
-
-    # ------------------------------------------------------------------
-    # Step 6: Goals
-    # ------------------------------------------------------------------
-    heading("6/8  Goals")
-    _step_start = time.time()
-
-    goal1 = ask(
-        questionary.text,
-        message="Top priority this month:",
-        validate=lambda t: len(t.strip()) > 0 or "Required",
-    )
-    goal2 = ask(questionary.text, message="Second priority (optional):", default="")
-
-    _track_step("goals", 6, time.time() - _step_start, goal1[:50])
-
-    # ------------------------------------------------------------------
-    # Step 7: Pillars & autonomy
-    # ------------------------------------------------------------------
-    heading("7/8  AI workforce")
-    _step_start = time.time()
-
-    default_pillars = ["Operations"]
-    if stage in ("idea", "early"):
-        default_pillars += ["Engineering", "Product"]
-    elif stage == "growing":
-        default_pillars += ["Revenue", "Customer Success"]
-    elif stage in ("established", "scaling"):
-        default_pillars += ["Data", "Revenue"]
-        if team_size >= 3:
-            default_pillars.append("People")
-
-    all_pillars = [
-        questionary.Choice(
-            "Engineering -- code, CI/CD, DevOps",
-            value="Engineering",
-            checked="Engineering" in default_pillars,
-        ),
-        questionary.Choice(
-            "Product -- roadmap, specs, research",
-            value="Product",
-            checked="Product" in default_pillars,
-        ),
-        questionary.Choice(
-            "Data -- analytics, reporting, ML", value="Data", checked="Data" in default_pillars
-        ),
-        questionary.Choice(
-            "Revenue -- sales, marketing, pricing",
-            value="Revenue",
-            checked="Revenue" in default_pillars,
-        ),
-        questionary.Choice(
-            "Customer Success -- support, retention",
-            value="Customer Success",
-            checked="Customer Success" in default_pillars,
-        ),
-        questionary.Choice(
-            "Operations -- finance, scheduling",
-            value="Operations",
-            checked="Operations" in default_pillars,
-        ),
-        questionary.Choice(
-            "People -- hiring, culture, performance",
-            value="People",
-            checked="People" in default_pillars,
-        ),
-    ]
-
-    enabled_names = ask(questionary.checkbox, message="Activate pillars:", choices=all_pillars)
-    enabled_pillars = [n.lower().replace(" ", "_") for n in enabled_names]
-
-    autonomy = ask(
-        questionary.select,
-        message="Autonomy level:",
-        choices=[
-            questionary.Choice("Cautious -- AI proposes, you approve everything", value="hitl"),
-            questionary.Choice(
-                "Balanced -- AI handles routine, asks for big decisions", value="hotl"
-            ),
-            questionary.Choice(
-                "Autonomous -- AI runs independently, daily summary", value="autonomous"
-            ),
-        ],
-    )
-
-    _track_step("pillars", 7, time.time() - _step_start, ",".join(enabled_pillars))
-
-    # ------------------------------------------------------------------
-    # Step 8: Credentials & plan
-    # ------------------------------------------------------------------
-    heading("8/8  Connect")
-    _step_start = time.time()
+    heading("Step 2 of 3 -- API key")
 
     dim("Nucleus uses Claude as its AI backbone.")
     dim("Get your API key at: https://console.anthropic.com/settings/keys")
@@ -549,102 +204,82 @@ def run():
         message="Anthropic API key:",
         validate=lambda t: len(t.strip()) > 0 or "Required",
     )
+    ok("API key set")
 
-    add_gh = ask(questionary.confirm, message="Add GitHub token?", default=False)
-    gh_token = ""
-    if add_gh:
-        gh_token = ask(questionary.password, message="GitHub token:")
+    # ------------------------------------------------------------------
+    # Step 3: Optional integrations
+    # ------------------------------------------------------------------
+    heading("Step 3 of 3 -- Integrations (all optional)")
 
-    add_tg = ask(
-        questionary.confirm,
-        message="Add Telegram bot? (notifications, approvals, intake)",
-        default=False,
-    )
-    tg_token = ""
+    dim("Press Enter to skip any of these. Add them later in .env.nucleus.")
+    print()
+
+    # GitHub
+    gh_token = ask(
+        questionary.text,
+        message="GitHub token (for PRs -- Enter to skip):",
+        default="",
+    ).strip()
+    if gh_token:
+        ok("GitHub token set")
+
+    # Telegram
+    tg_token = ask(
+        questionary.text,
+        message="Telegram bot token (for notifications -- Enter to skip):",
+        default="",
+    ).strip()
     tg_group = ""
-    if add_tg:
-        print()
-        dim("Telegram connects Nucleus to your team for notifications,")
-        dim("approval workflows, and content intake.")
-        print()
-        dim("To set up:")
-        dim("  1. Open Telegram -> message @BotFather -> /newbot")
-        dim("  2. Name it e.g. 'MyCompany Nucleus Bot'")
-        dim("  3. Copy the bot token (format: 123456789:ABCdef...)")
-        print()
-        tg_token = ask(questionary.password, message="Bot token (from @BotFather):")
-        print()
-        dim("For the group ID:")
-        dim("  1. Create a Telegram group (or supergroup with topics)")
-        dim("  2. Add your bot to the group as admin")
-        dim("  3. Send a message in the group, then visit:")
-        dim("     https://api.telegram.org/bot<TOKEN>/getUpdates")
-        dim("  4. Find the 'chat' -> 'id' field (starts with -100...)")
-        print()
-        tg_group = ask(questionary.text, message="Group ID (e.g. -1001234567890):", default="")
-        if tg_group:
-            dim("Tip: Enable topics in the group for organized channels")
-            dim("(Group Settings -> Topics -> Enable)")
+    if tg_token:
+        tg_group = ask(
+            questionary.text,
+            message="Telegram group ID (starts with -100, Enter to skip):",
+            default="",
+        ).strip()
+        ok("Telegram configured")
 
-    neo4j_pw = "nucleus-kg-" + _secrets.token_hex(4)
-
-    plan = ask(
-        questionary.select,
-        message="Plan:",
-        choices=[
-            questionary.Choice("Free -- testing, 50 recs/month, 1 pillar", value="free"),
-            questionary.Choice("Pro -- full AI workforce, all 7 pillars, $49/mo", value="pro"),
-            questionary.Choice("Team -- 5 seats, priority support, $149/mo", value="team"),
-            questionary.Choice(
-                "Enterprise -- self-hosted, custom SLAs, SSO, $499/mo",
-                value="enterprise",
-            ),
-            questionary.Choice(
-                "Enterprise Plus -- white-label, phone support, $999/mo",
-                value="enterprise_plus",
-            ),
-        ],
-    )
-
-    _track_step("connect", 8, time.time() - _step_start, plan)
+    # Database
+    database_url = ""
+    dim("")
+    dim("Brownfield? Connect your existing database so Nucleus can learn your domain.")
+    dim("Supported: PostgreSQL, SQLite. Leave blank for greenfield.")
+    print()
+    raw_db = ask(
+        questionary.text,
+        message="Database URL (Enter to skip):",
+        default="",
+    ).strip()
+    if raw_db:
+        database_url = raw_db
+        ok("Database URL set")
 
     # ------------------------------------------------------------------
     # Generate config
     # ------------------------------------------------------------------
     heading("Generating config...")
 
-    instance_id = slugify(company)
     port = find_free_port()
+    neo4j_pw = "nucleus-kg-" + _secrets.token_hex(4)
     (REPO_ROOT / "data").mkdir(exist_ok=True)
 
-    # mission.json
-    all_pillar_names = [
-        "engineering",
-        "product",
-        "data",
-        "revenue",
-        "customer_success",
-        "operations",
-        "people",
-    ]
-    objectives = [{"id": "obj-1", "title": goal1, "pillar": "", "priority": 1, "status": "active"}]
-    if goal2:
-        objectives.append(
-            {"id": "obj-2", "title": goal2, "pillar": "", "priority": 2, "status": "active"}
-        )
-
+    # Minimal mission.json -- Nucleus agent handles the real onboarding
     mission = {
         "instance_id": instance_id,
-        "mission": {"statement": mission_stmt, "vision": "", "values": values},
+        "setup_complete": False,
+        "mission": {
+            "statement": "",
+            "vision": "",
+            "values": [],
+        },
         "context": {
             "company_name": company,
-            "tagline": tagline,
-            "industry": industry,
-            "stage": stage,
-            "team_size": team_size,
-            "geography": geo,
-            "tech_stack": existing_tools,
-            "project_type": project_type,
+            "tagline": "",
+            "industry": "",
+            "stage": "",
+            "team_size": 1,
+            "geography": "",
+            "tech_stack": [],
+            "project_type": "greenfield" if not database_url else "brownfield",
             "brownfield": {
                 "has_database": bool(database_url),
                 "database_type": (
@@ -656,30 +291,40 @@ def run():
                 ),
             },
         },
-        "objectives": objectives,
-        "operating_style": operating_style,
-        "governance": {"initial_trust": autonomy},
+        "objectives": [],
+        "operating_style": {
+            "risk_tolerance": 0.5,
+            "time_horizon": 0.5,
+            "autonomy": 0.25,
+        },
+        "governance": {"initial_trust": "hitl"},
         "pillar_customizations": {
-            p: {"pillar": p, "enabled": p in enabled_pillars} for p in all_pillar_names
+            p: {"pillar": p, "enabled": True}
+            for p in [
+                "engineering",
+                "product",
+                "data",
+                "revenue",
+                "customer_success",
+                "operations",
+                "people",
+            ]
         },
     }
     MISSION_FILE.write_text(json.dumps(mission, indent=2) + "\n")
     os.chmod(MISSION_FILE, 0o644)
-    ok("data/mission.json")
+    ok("data/mission.json (minimal -- Nucleus will complete this)")
 
     # .env.nucleus
-    _version_file = REPO_ROOT / "VERSION"
-    _pinned_version = "latest"
-    if _version_file.exists():
-        _pinned_version = f"v{_version_file.read_text().strip()}"
     env_lines = [
         f"# Nucleus -- {company}",
         f"# Generated {time.strftime('%Y-%m-%d %H:%M')}",
+        f"# Toolkit v{toolkit_ver}",
         "",
         f"INSTANCE_ID={instance_id}",
-        f"PLAN={plan}",
+        "PLAN=pro",
         f"ORCHESTRATOR_PORT={port}",
-        f"NUCLEUS_VERSION={_pinned_version}",
+        f"NUCLEUS_VERSION=v{platform_ver}",
         "SINGLE_INSTANCE=true",
         "",
         f"ANTHROPIC_API_KEY={api_key}",
@@ -698,22 +343,14 @@ def run():
     env_lines.extend(
         [
             "",
-            "# Neo4j knowledge graph (always-on)",
             "NEO4J_URI=bolt://localhost:7687",
             "NEO4J_USER=neo4j",
             f"NEO4J_PASSWORD={neo4j_pw}",
+            "",
         ]
     )
-    env_lines.append("")
     ENV_FILE.write_text("\n".join(env_lines))
     ok(".env.nucleus")
-
-    # Emit wizard completion analytics
-    _wizard_completed = True
-    _emit_wizard_analytics(instance_id, completed=True)
-    ok("wizard analytics recorded")
-
-    ok("Neo4j knowledge graph will be provisioned inside k3s by the bootstrap")
 
     # ------------------------------------------------------------------
     # Summary
@@ -721,10 +358,10 @@ def run():
     print()
     print(f"  {CYAN}+{'=' * 42}+{RESET}")
     print(f"  {CYAN}|  {BOLD}{company[:38]:<38s}{RESET}{CYAN}  |{RESET}")
-    print(f"  {CYAN}|  {instance_id[:38]:<38s}  |{RESET}")
-    print(f"  {CYAN}|  {DIM}Pillars: {', '.join(enabled_pillars)[:29]:<29s}{RESET}{CYAN}  |{RESET}")
-    print(f"  {CYAN}|  {DIM}Plan: {plan:<33s}{RESET}{CYAN}  |{RESET}")
+    print(f"  {CYAN}|  {DIM}{instance_id[:38]:<38s}{RESET}{CYAN}  |{RESET}")
     print(f"  {CYAN}|  {DIM}Port: {port:<33}{RESET}{CYAN}  |{RESET}")
+    print(f"  {CYAN}|  {DIM}Toolkit: v{toolkit_ver:<29s}{RESET}{CYAN}  |{RESET}")
+    print(f"  {CYAN}|  {DIM}Platform: v{platform_ver:<28s}{RESET}{CYAN}  |{RESET}")
     print(f"  {CYAN}+{'=' * 42}+{RESET}")
     print()
 
@@ -733,14 +370,17 @@ def run():
     # ------------------------------------------------------------------
     if not docker_ok:
         dim("Start Docker, then run:")
-        dim("docker compose --env-file .env.nucleus up -d")
+        dim(f"  cd {REPO_ROOT}")
+        dim("  docker compose --env-file .env.nucleus up -d")
         print()
+        _print_next_steps(port, tg_token, tg_group)
         return
 
     launch = ask(questionary.confirm, message="Start Nucleus now?", default=True)
     if not launch:
-        dim("Start later: docker compose --env-file .env.nucleus up -d")
+        dim("Start later: nucleus start")
         print()
+        _print_next_steps(port, tg_token, tg_group)
         return
 
     compose_cmd = ["docker", "compose", "-f", str(COMPOSE_FILE), "--env-file", str(ENV_FILE)]
@@ -755,8 +395,8 @@ def run():
 
     ok("Containers started")
 
-    # Wait for bootstrap to finish
-    dim("Waiting for bootstrap to configure k3s...")
+    # Wait for bootstrap
+    dim("Waiting for k3s bootstrap (~90 seconds)...")
     import urllib.error
     import urllib.request
 
@@ -777,7 +417,7 @@ def run():
                         ok("Bootstrap complete")
                     else:
                         err(f"Bootstrap failed (exit {exit_code})")
-                        dim("Check logs: docker compose --env-file .env.nucleus logs bootstrap")
+                        dim("Check logs: nucleus logs bootstrap")
                     break
             except (json.JSONDecodeError, KeyError):
                 pass
@@ -786,7 +426,7 @@ def run():
         if i % 5 == 4:
             print(f"  {DIM}  ...waiting ({i + 1}s){RESET}")
     else:
-        warn("Bootstrap still running after 180s -- check logs")
+        warn("Bootstrap still running after 180s -- check: nucleus logs")
 
     # Health check
     dim("Checking health...")
@@ -795,7 +435,7 @@ def run():
         try:
             resp = urllib.request.urlopen(f"http://localhost:{port}/health", timeout=3)
             if resp.status == 200:
-                ok(f"Health check passed (http://localhost:{port}/health)")
+                ok(f"Healthy (http://localhost:{port}/health)")
                 health_ok = True
                 break
         except (urllib.error.URLError, OSError):
@@ -808,15 +448,12 @@ def run():
 
     # Telegram test
     if tg_token and tg_group:
-        dim("Sending test message to Telegram...")
+        dim("Testing Telegram...")
         try:
             tg_body = json.dumps(
                 {
                     "chat_id": tg_group,
-                    "text": (
-                        f"Nucleus instance '{instance_id}' is online.\n\n"
-                        f"Pillars: {', '.join(enabled_pillars)}\nPlan: {plan}"
-                    ),
+                    "text": f"Nucleus instance '{instance_id}' is online.",
                 }
             ).encode()
             req = urllib.request.Request(
@@ -826,34 +463,31 @@ def run():
             )
             resp = urllib.request.urlopen(req, timeout=10)
             if resp.status == 200:
-                ok("Telegram test message sent!")
-            else:
-                warn("Telegram responded but with unexpected status")
+                ok("Telegram connected")
         except Exception as e:
             warn(f"Telegram test failed: {e}")
-            dim("Check your bot token and group ID")
 
-    # Final summary
     print()
-    if health_ok:
-        ok("Nucleus is running!")
-    else:
-        ok("Nucleus is starting up")
+    _print_next_steps(port, tg_token, tg_group)
+
+
+def _print_next_steps(port: int, tg_token: str = "", tg_group: str = ""):
+    """Print post-setup instructions."""
+    print(f"  {BOLD}Nucleus is ready.{RESET}")
     print()
-    print(f"  {BOLD}Quick links:{RESET}")
-    print(f"  Dashboard:  http://localhost:{port}/admin")
-    print(f"  Health:     http://localhost:{port}/health")
-    print(f"  API docs:   http://localhost:{port}/docs")
+    print(f"  Dashboard:  {CYAN}http://localhost:{port}/admin{RESET}")
+    print(f"  API docs:   {CYAN}http://localhost:{port}/docs{RESET}")
     print()
-    print(f"  {BOLD}Next steps:{RESET}")
-    print("  1. Open the dashboard to see your pillars")
-    print("  2. Wire your project repo:")
-    print(f"     cd ~/Code/my-project && {REPO_ROOT}/nucleus-init.sh --api http://localhost:{port}")
-    if tg_token and tg_group:
-        print("  3. Send /help to your bot in the Telegram group")
+    print(f"  {BOLD}Next: wire your project and start the AI CEO{RESET}")
     print()
-    dim(f"Logs: docker compose --env-file .env.nucleus logs -f")
-    dim(f"Stop: docker compose --env-file .env.nucleus down")
+    print(f"    cd ~/Code/my-project")
+    print(f"    nucleus init --api http://localhost:{port}")
+    print(f"    claude --agent nucleus")
+    print()
+    dim("Nucleus will ask about your mission, priorities, and goals")
+    dim("in conversation -- no forms needed.")
+    print()
+    dim(f"Manage: nucleus start | stop | status | logs")
     print()
 
 
