@@ -1,0 +1,91 @@
+# Nucleus Brain — Self-Hosted Instance
+#
+# Install:
+#   curl -sSL https://nucleusbrain.com/setup.sh | bash
+#
+# Manual start:
+#   docker compose --env-file .env.nucleus up -d
+#
+# Upgrade:
+#   1. Edit NUCLEUS_VERSION in .env.nucleus (e.g. NUCLEUS_VERSION=v0.6.0)
+#   2. docker compose --env-file .env.nucleus pull
+#   3. docker compose --env-file .env.nucleus up -d
+#
+# Multi-instance:
+#   Each Nucleus instance lives in its own directory with its own .env.nucleus.
+#   Ports auto-increment (8100, 8200, ...). Volumes are namespaced by directory.
+#
+# Architecture:
+#   docker-compose
+#   └── k3s (single container, lightweight K8s)
+#       └── inst-<instance_id> namespace
+#           ├── nucleus StatefulSet (dolt + orchestrator + Telegram bot)
+#           ├── CronJobs — intake, forage, pod-executor, health...
+#           └── Agent Jobs — spawned on demand by pod-executor
+
+services:
+  k3s:
+    image: rancher/k3s:v1.31.6-k3s1
+    privileged: true
+    tmpfs:
+      - /run
+      - /var/run
+    environment:
+      K3S_KUBECONFIG_MODE: "644"
+      K3S_TOKEN: "nucleus-${INSTANCE_ID:-default}"
+    command:
+      - server
+      - --disable=traefik
+      - --disable=metrics-server
+      - --disable=servicelb
+      - --write-kubeconfig-mode=644
+      - --data-dir=/var/lib/rancher/k3s
+      - --tls-san=k3s
+      - --kube-proxy-arg=nodeport-addresses=0.0.0.0/0
+    ports:
+      - "${ORCHESTRATOR_PORT:-8100}:80"
+    volumes:
+      - k3s-data:/var/lib/rancher/k3s
+      - kubeconfig:/etc/rancher/k3s
+      - nucleus-data:/data/nucleus
+    healthcheck:
+      test: ["CMD", "kubectl", "get", "nodes", "--kubeconfig=/etc/rancher/k3s/k3s.yaml"]
+      interval: 10s
+      timeout: 5s
+      start_period: 30s
+      retries: 10
+    restart: unless-stopped
+    networks:
+      - nucleus
+
+  bootstrap:
+    image: farmera/nucleus-bootstrap:${NUCLEUS_VERSION:-latest}
+    depends_on:
+      k3s:
+        condition: service_healthy
+    environment:
+      INSTANCE_ID: "${INSTANCE_ID:-nucleus}"
+      PLAN: "${PLAN:-pro}"
+      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY}"
+      GH_TOKEN: "${GH_TOKEN:-}"
+      TELEGRAM_BOT_TOKEN: "${TELEGRAM_BOT_TOKEN:-}"
+      TG_GROUP_ID: "${TG_GROUP_ID:-}"
+      NEO4J_PASSWORD: "${NEO4J_PASSWORD:-}"
+      X_API_BEARER_TOKEN: "${X_API_BEARER_TOKEN:-}"
+      DATABASE_URL: "${DATABASE_URL:-}"
+      KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+      K3S_URL: https://k3s:6443
+    volumes:
+      - kubeconfig:/etc/rancher/k3s:ro
+      - ./data/mission.json:/app/mission.json:ro,z
+    networks:
+      - nucleus
+
+volumes:
+  k3s-data:
+  kubeconfig:
+  nucleus-data:
+
+networks:
+  nucleus:
+    driver: bridge

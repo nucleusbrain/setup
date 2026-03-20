@@ -1,0 +1,270 @@
+#!/usr/bin/env bash
+# nucleus — CLI for Nucleus Brain
+#
+# Install: The setup.sh installer links this to /usr/local/bin/nucleus
+#
+# Subcommands:
+#   nucleus init [args...]     Bootstrap Nucleus into current project
+#   nucleus update             Pull latest setup repo updates
+#   nucleus version            Show installed version
+#   nucleus status             Show orchestrator health
+#   nucleus logs               Tail container logs
+#   nucleus start              Start Nucleus infrastructure
+#   nucleus stop               Stop Nucleus infrastructure
+#   nucleus restart             Restart Nucleus infrastructure
+#   nucleus help               Show this help
+
+set -euo pipefail
+
+CYAN='\033[36m'
+GREEN='\033[32m'
+YELLOW='\033[33m'
+RED='\033[31m'
+DIM='\033[90m'
+BOLD='\033[1m'
+RESET='\033[0m'
+
+ok()   { echo -e "${GREEN}  + $*${RESET}"; }
+warn() { echo -e "${YELLOW}  ! $*${RESET}"; }
+err()  { echo -e "${RED}  x $*${RESET}" >&2; }
+info() { echo -e "  ${DIM}$*${RESET}"; }
+
+# ── Locate the setup directory ────────────────────────────────────────────────
+
+find_setup_dir() {
+    # 1. Explicit env var
+    if [ -n "${NUCLEUS_HOME:-}" ] && [ -d "$NUCLEUS_HOME" ]; then
+        echo "$NUCLEUS_HOME"
+        return
+    fi
+
+    # 2. Walk up from this script's location (handles symlinks)
+    local script_dir
+    script_dir="$(cd "$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")" && pwd)"
+    if [ -f "$script_dir/setup-wizard.py" ]; then
+        echo "$script_dir"
+        return
+    fi
+
+    # 3. Common install locations
+    for dir in \
+        "$HOME/nucleus" \
+        "$HOME/.nucleus" \
+        "$HOME/Code/nucleus" \
+        "$HOME/Projects/nucleus"; do
+        if [ -d "$dir" ] && [ -f "$dir/docker-compose.yml" ]; then
+            echo "$dir"
+            return
+        fi
+    done
+
+    echo ""  # not found
+}
+
+SETUP_DIR="$(find_setup_dir)"
+
+# ── Usage ────────────────────────────────────────────────────────────────────
+
+usage() {
+    cat << 'EOF'
+Nucleus Brain — autonomous AI enterprise platform
+
+Usage:
+  nucleus init [--api URL] [--instance ID] [--skip-beads]
+  nucleus update
+  nucleus version
+  nucleus status
+  nucleus start
+  nucleus stop
+  nucleus restart
+  nucleus logs [-f]
+  nucleus wizard
+  nucleus help
+
+Environment:
+  NUCLEUS_HOME    Path to Nucleus setup directory (auto-detected if not set)
+
+Examples:
+  nucleus init                         Bootstrap Nucleus into current project
+  nucleus init --api http://localhost:8100
+  nucleus status                       Show orchestrator health
+  nucleus start                        Start infrastructure
+  nucleus stop                         Stop infrastructure
+  nucleus logs -f                      Follow container logs
+EOF
+}
+
+# ── Helpers ──────────────────────────────────────────────────────────────────
+
+require_setup_dir() {
+    if [ -z "$SETUP_DIR" ]; then
+        err "Cannot locate Nucleus setup directory."
+        err "Set NUCLEUS_HOME or reinstall: curl -sSL https://nucleusbrain.com/setup.sh | bash"
+        exit 1
+    fi
+}
+
+# Detect the .env.nucleus file location
+find_env_file() {
+    if [ -f "$SETUP_DIR/.env.nucleus" ]; then
+        echo "$SETUP_DIR/.env.nucleus"
+    else
+        echo ""
+    fi
+}
+
+# Run docker compose with the right config
+dc() {
+    require_setup_dir
+    local env_file
+    env_file="$(find_env_file)"
+    if [ -z "$env_file" ]; then
+        err "No .env.nucleus found. Run the setup wizard first: nucleus wizard"
+        exit 1
+    fi
+    docker compose -f "$SETUP_DIR/docker-compose.yml" --env-file "$env_file" "$@"
+}
+
+# Read ORCHESTRATOR_PORT from .env.nucleus (default 8100)
+get_port() {
+    local env_file
+    env_file="$(find_env_file)"
+    if [ -n "$env_file" ] && [ -f "$env_file" ]; then
+        grep -oP 'ORCHESTRATOR_PORT=\K[0-9]+' "$env_file" 2>/dev/null || echo "8100"
+    else
+        echo "8100"
+    fi
+}
+
+# ── Subcommands ──────────────────────────────────────────────────────────────
+
+cmd_init() {
+    require_setup_dir
+    exec "$SETUP_DIR/nucleus-init.sh" "$@"
+}
+
+cmd_update() {
+    require_setup_dir
+    echo -e "${CYAN}Updating Nucleus Brain...${RESET}"
+    git -C "$SETUP_DIR" pull origin main
+    ok "Updated to $(cat "$SETUP_DIR/VERSION" 2>/dev/null || echo 'latest')"
+}
+
+cmd_version() {
+    require_setup_dir
+    if [ -f "$SETUP_DIR/VERSION" ]; then
+        echo "Nucleus Brain v$(cat "$SETUP_DIR/VERSION")"
+    else
+        err "VERSION file not found"
+        exit 1
+    fi
+}
+
+cmd_status() {
+    local port
+    port="$(get_port)"
+    echo -e "${CYAN}Nucleus Brain Status${RESET}"
+    echo ""
+
+    # Check Docker containers
+    if docker compose -f "$SETUP_DIR/docker-compose.yml" ps --status running 2>/dev/null | grep -q k3s; then
+        ok "Docker: k3s running"
+    else
+        err "Docker: k3s not running"
+        info "Start with: nucleus start"
+        return 1
+    fi
+
+    # Check API health
+    local health
+    health=$(curl -sf "http://localhost:${port}/health" 2>/dev/null || echo "")
+    if [ -n "$health" ]; then
+        ok "API: healthy (port ${port})"
+        local version
+        version=$(curl -sf "http://localhost:${port}/api/version" 2>/dev/null | python3 -c "import sys,json; print(json.load(sys.stdin).get('version','?'))" 2>/dev/null || echo "?")
+        info "Version: ${version}"
+    else
+        warn "API: not responding on port ${port}"
+        info "k3s may still be bootstrapping (~90 seconds on first start)"
+    fi
+
+    echo ""
+}
+
+cmd_start() {
+    require_setup_dir
+    echo -e "${CYAN}Starting Nucleus Brain...${RESET}"
+    dc up -d
+    echo ""
+    local port
+    port="$(get_port)"
+    ok "Started"
+    info "Dashboard: http://localhost:${port}/admin"
+    info "API docs:  http://localhost:${port}/docs"
+    info "Health:    http://localhost:${port}/health"
+    echo ""
+    info "First boot takes ~90 seconds for k3s to initialize."
+    info "Check status: nucleus status"
+}
+
+cmd_stop() {
+    require_setup_dir
+    echo -e "${CYAN}Stopping Nucleus Brain...${RESET}"
+    dc down
+    ok "Stopped (data preserved)"
+}
+
+cmd_restart() {
+    require_setup_dir
+    echo -e "${CYAN}Restarting Nucleus Brain...${RESET}"
+    dc down
+    dc up -d
+    ok "Restarted"
+}
+
+cmd_logs() {
+    require_setup_dir
+    dc logs "$@"
+}
+
+cmd_wizard() {
+    require_setup_dir
+    local venv="$SETUP_DIR/.venv"
+    if [ ! -d "$venv" ]; then
+        info "Creating venv..."
+        python3 -m venv "$venv"
+        "$venv/bin/pip" install --upgrade pip -q 2>/dev/null
+        "$venv/bin/pip" install questionary pyyaml httpx -q 2>/dev/null
+    fi
+    cd "$SETUP_DIR"
+    "$venv/bin/python" setup-wizard.py
+}
+
+# ── Dispatch ─────────────────────────────────────────────────────────────────
+
+if [ $# -eq 0 ]; then
+    usage
+    exit 0
+fi
+
+case "$1" in
+    init)       shift; cmd_init "$@" ;;
+    update)     shift; cmd_update "$@" ;;
+    version)    shift; cmd_version "$@" ;;
+    status)     shift; cmd_status "$@" ;;
+    start)      shift; cmd_start "$@" ;;
+    stop)       shift; cmd_stop "$@" ;;
+    restart)    shift; cmd_restart "$@" ;;
+    logs)       shift; cmd_logs "$@" ;;
+    wizard)     shift; cmd_wizard "$@" ;;
+    help|-h|--help)
+        usage
+        exit 0
+        ;;
+    *)
+        err "Unknown command: $1"
+        echo ""
+        usage
+        exit 1
+        ;;
+esac
