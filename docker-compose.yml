@@ -26,6 +26,11 @@
 services:
   k3s:
     image: rancher/k3s:v1.31.6-k3s1
+    # Stable hostname ensures k3s node-name survives container restarts.
+    # Without this, k3s gets a new container-ID hostname on each restart,
+    # causing PV node-affinity mismatches (PVs bound to the old node name
+    # can never be scheduled again).
+    hostname: nucleus-k3s
     privileged: true
     tmpfs:
       - /run
@@ -35,6 +40,7 @@ services:
       K3S_TOKEN: "nucleus-${INSTANCE_ID:-default}"
     command:
       - server
+      - --node-name=nucleus-k3s
       - --disable=traefik
       - --disable=metrics-server
       - --disable=servicelb
@@ -73,6 +79,12 @@ services:
       NEO4J_PASSWORD: "${NEO4J_PASSWORD:-}"
       X_API_BEARER_TOKEN: "${X_API_BEARER_TOKEN:-}"
       DATABASE_URL: "${DATABASE_URL:-}"
+      CLAUDE_OAUTH_JSON: "${CLAUDE_OAUTH_JSON:-}"
+      DOCKERCONFIGJSON: "${DOCKERCONFIGJSON:-}"
+      ORG_ID: "${ORG_ID:-}"
+      PARENT_ORG_URL: "${PARENT_ORG_URL:-}"
+      NUCLEUS_MCP_ENABLED: "${NUCLEUS_MCP_ENABLED:-false}"
+      NUCLEUS_API_KEY: "${NUCLEUS_API_KEY:-}"
       KUBECONFIG: /etc/rancher/k3s/k3s.yaml
       K3S_URL: https://k3s:6443
     volumes:
