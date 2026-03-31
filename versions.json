@@ -1,12 +1,12 @@
 {
-  "toolkit": "1.1.0",
+  "toolkit": "1.1.1",
   "platform_compat": {
-    "min": "0.5.0",
-    "max": "1.0.0",
-    "note": "Agents in this toolkit require platform API v0.5.0+. Platform versions >= 1.0.0 may have breaking API changes."
+    "min": "0.6.0",
+    "max": "0.7.0",
+    "note": "Agents in this toolkit require platform API v0.6.0+. Tested with nucleus-bootstrap v0.6.63."
   },
   "agent_schema": 1,
-  "released": "2026-03-23",
+  "released": "2026-03-31",
   "update_check_url": "https://api.github.com/repos/nucleusbrain/setup/releases/latest",
   "platform_releases_url": "https://hub.docker.com/v2/repositories/farmera/nucleus-bootstrap/tags"
 }
